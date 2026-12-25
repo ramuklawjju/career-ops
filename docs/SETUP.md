@@ -4,7 +4,7 @@
 
 - [Claude Code](https://claude.ai/code) installed and configured
 - Node.js 18+ (for PDF generation and utility scripts)
-- (Optional) Go 1.21+ (for the dashboard TUI)
+- (Optional) Go 1.24+ (for the dashboard TUI)
 
 ## Quick Start (5 steps)
 
@@ -58,6 +58,7 @@ Then paste a job offer URL or description. Career-ops will automatically evaluat
 |--------|-----|
 | Evaluate an offer | Paste a URL or JD text |
 | Search for offers | `/career-ops scan` |
+| Search company job boards without using tokens | `npm run scan` |
 | Process pending URLs | `/career-ops pipeline` |
 | Generate a PDF | `/career-ops pdf` |
 | Batch evaluate | `/career-ops batch` |
@@ -76,5 +77,5 @@ node verify-pipeline.mjs     # Check pipeline integrity
 ```bash
 cd dashboard
 go build -o career-dashboard .
-./career-dashboard            # Opens TUI pipeline viewer
+./career-dashboard --path ..  # Opens TUI pipeline viewer
 ```

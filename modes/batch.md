@@ -5,7 +5,7 @@ Dos modos de uso: **conductor --chrome** (navega portales en tiempo real) o **st
 ## Arquitectura
 
 ```
-Claude Conductor (claude --chrome --dangerously-skip-permissions)
+Claude Conductor (claude --chrome)
   │
   │  Chrome: navega portales (sesiones logueadas)
   │  Lee DOM directo — el usuario ve todo en tiempo real
@@ -44,9 +44,12 @@ batch/
    c. Calcular siguiente REPORT_NUM secuencial
    d. Ejecutar via Bash:
       ```bash
-      claude -p --dangerously-skip-permissions \
+      claude -p --permission-mode dontAsk \
         --append-system-prompt-file batch/batch-prompt.md \
-        "Procesa esta oferta. URL: {url}. JD: /tmp/batch-jd-{id}.txt. Report: {num}. ID: {id}"
+        --allowedTools "Read" "Glob" "Grep" "WebSearch" "WebFetch" \
+          "Edit(./reports/**)" "Edit(./output/**)" "Edit(./batch/tracker-additions/**)" \
+          "Bash(node generate-pdf.mjs *)" \
+        -- "Procesa esta oferta. URL: {url}. JD: /tmp/batch-jd-{id}.txt. Report: {num}. ID: {id}"
       ```
    e. Actualizar `batch-state.tsv` (completed/failed + score + report_num)
    f. Log a `logs/{report_num}-{id}.log`
@@ -66,6 +69,7 @@ Opciones:
 - `--start-from N` — empieza desde ID N
 - `--parallel N` — N workers en paralelo
 - `--max-retries N` — intentos por oferta (default: 2)
+- `--skip-permissions` — workers sin restricciones, solo en un sandbox desechable
 
 ## Formato batch-state.tsv
 
@@ -86,10 +90,12 @@ id	url	status	started_at	completed_at	report_num	score	error	retries
 
 Cada worker recibe `batch-prompt.md` como system prompt. Es self-contained.
 
+**Permisos:** un JD es texto no confiable y puede contener instrucciones maliciosas. Por eso cada worker solo puede leer, buscar en la web, ejecutar `generate-pdf.mjs` y escribir en `reports/`, `output/` y `batch/tracker-additions/`.
+
 El worker produce:
 1. Report `.md` en `reports/`
 2. PDF en `output/`
-3. Línea de tracker en `batch/tracker-additions/{id}.tsv`
+3. Línea de tracker en `batch/tracker-additions/{report_num}-{company-slug}.tsv`
 4. JSON de resultado por stdout
 
 ## Gestión de errores

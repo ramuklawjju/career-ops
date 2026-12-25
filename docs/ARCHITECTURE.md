@@ -24,7 +24,7 @@
      │                    Output Pipeline                      │
      │  ┌──────────┐  ┌────────────┐  ┌───────────────────┐  │
      │  │ Report.md│  │  PDF (HTML  │  │ Tracker TSV       │  │
-     │  │ (A-F eval)│  │  → Puppeteer)│  │ (merge-tracker)  │  │
+     │  │ (A-F eval)│  │ → Playwright)│  │ (merge-tracker)  │  │
      │  └──────────┘  └────────────┘  └───────────────────┘  │
      └────────────────────────────────────────────────────────┘
                                │
@@ -68,6 +68,8 @@ Each worker is a headless Claude instance (`claude -p`) that receives the full `
 - PDF
 - Tracker TSV line
 
+Job pages are untrusted input, so workers run with an allowlist: they can read, search the web, run `generate-pdf.mjs`, and write only to `reports/`, `output/` and `batch/tracker-additions/`. `--skip-permissions` removes the limits and is meant only for a disposable sandbox.
+
 The orchestrator manages parallelism, state, retries, and resume.
 
 ## Data Flow
@@ -85,7 +87,7 @@ templates/cv-template.html → PDF generation template
 
 - Reports: `{###}-{company-slug}-{YYYY-MM-DD}.md` (3-digit zero-padded)
 - PDFs: `cv-candidate-{company-slug}-{YYYY-MM-DD}.pdf`
-- Tracker TSVs: `batch/tracker-additions/{id}.tsv`
+- Tracker TSVs: `batch/tracker-additions/{###}-{company-slug}.tsv`
 
 ## Pipeline Integrity
 
@@ -98,12 +100,15 @@ Scripts maintain data consistency:
 | `dedup-tracker.mjs` | Removes duplicate entries by company+role |
 | `normalize-statuses.mjs` | Maps status aliases to canonical values |
 | `cv-sync-check.mjs` | Validates setup consistency |
+| `scan-portals.mjs` | Finds new offers through public ATS APIs, without an LLM |
+
+The tracker scripts share `lib/tracker.mjs`, which reads statuses and aliases from `templates/states.yml`. Two rows count as the same offer only when the company and the role match, ignoring word order, punctuation, common abbreviations and remote/hybrid tags.
 
 ## Dashboard TUI
 
 The `dashboard/` directory contains a standalone Go TUI application that visualizes the pipeline:
 
-- Filter tabs: All, Evaluada, Aplicado, Entrevista, Top >=4, No Aplicar
+- Filter tabs: All, Evaluated, Applied, Interview, Top >=4, Skip
 - Sort modes: Score, Date, Company, Status
 - Grouped/flat view
 - Lazy-loaded report previews

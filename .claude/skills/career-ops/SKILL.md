@@ -1,15 +1,16 @@
 ---
 name: career-ops
 description: AI job search command center -- evaluate offers, generate CVs, scan portals, track applications
-user_invocable: true
-args: mode
+argument-hint: "[mode | job URL | JD text]"
 ---
 
 # career-ops -- Router
 
 ## Mode Routing
 
-Determine the mode from `{{mode}}`:
+User input: $ARGUMENTS
+
+Determine the mode from the user input:
 
 | Input | Mode |
 |-------|------|
@@ -28,9 +29,9 @@ Determine the mode from `{{mode}}`:
 | `scan` | `scan` |
 | `batch` | `batch` |
 
-**Auto-pipeline detection:** If `{{mode}}` is not a known sub-command AND contains JD text (keywords: "responsibilities", "requirements", "qualifications", "about the role", "we're looking for", company name + role) or a URL to a JD, execute `auto-pipeline`.
+**Auto-pipeline detection:** If the input is not a known sub-command AND contains JD text (keywords: "responsibilities", "requirements", "qualifications", "about the role", "we're looking for", company name + role) or a URL to a JD, execute `auto-pipeline`.
 
-If `{{mode}}` is not a sub-command AND doesn't look like a JD, show discovery.
+If the input is not a sub-command AND doesn't look like a JD, show discovery.
 
 ---
 

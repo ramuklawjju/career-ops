@@ -1,9 +1,9 @@
 # Portal Scanner Configuration
 # Used by /career-ops scan to discover new offers automatically.
 #
-# Strategy (3 levels):
-#   1. Playwright → careers_url of each company (real-time, reliable)
-#   2. Greenhouse API → structured JSON (fast, Greenhouse-only)
+# Strategy:
+#   1. node scan-portals.mjs → public APIs of Greenhouse, Ashby and Lever (fast, no tokens)
+#   2. Playwright → careers_url of companies on other platforms
 #   3. WebSearch with site: filters (broad discovery, may be stale)
 #
 # IMPORTANT: Each company in tracked_companies MUST have careers_url.
@@ -17,7 +17,9 @@
 
 # -- Title filter --
 # The scanner uses these keywords to decide if a title is relevant.
-# At least 1 positive must match AND 0 negatives must match (case-insensitive).
+# At least 1 positive must match AND 0 negatives must match.
+# Matching is case-insensitive and on whole words, so "AI" does not match "Retail"
+# and "Intern" does not match "Internal Tools".
 
 title_filter:
   positive:
@@ -61,6 +63,7 @@ title_filter:
     # [CUSTOMIZE] Add keywords for roles you want to exclude
     - "Junior"
     - "Intern"
+    - "Internship"
     - ".NET"
     - "Java "
     - "iOS"
@@ -194,9 +197,7 @@ tracked_companies:
     enabled: true
 
   - name: OpenAI
-    careers_url: https://openai.com/careers
-    scan_method: websearch
-    scan_query: 'site:openai.com/careers "Solutions" OR "Forward Deployed" OR "AI Engineer"'
+    careers_url: https://jobs.ashbyhq.com/openai
     enabled: true
 
   # -- Voice AI & Conversational AI --
@@ -208,8 +209,7 @@ tracked_companies:
     enabled: true
 
   - name: Parloa
-    careers_url: https://job-boards.eu.greenhouse.io/parloa
-    api: https://boards-api.greenhouse.io/v1/boards/parloa/jobs
+    careers_url: https://jobs.ashbyhq.com/parloa
     notes: "Berlin EMEA. Voice AI enterprise."
     enabled: true
 
@@ -275,8 +275,7 @@ tracked_companies:
     enabled: true
 
   - name: Temporal
-    careers_url: https://job-boards.greenhouse.io/temporal
-    api: https://boards-api.greenhouse.io/v1/boards/temporal/jobs
+    careers_url: https://jobs.ashbyhq.com/temporal
     notes: "Workflow orchestration."
     enabled: true
 
@@ -287,8 +286,7 @@ tracked_companies:
     enabled: true
 
   - name: RunPod
-    careers_url: https://job-boards.greenhouse.io/runpod
-    api: https://boards-api.greenhouse.io/v1/boards/runpod/jobs
+    careers_url: https://jobs.ashbyhq.com/runpod
     notes: "GPU cloud for AI."
     enabled: true
 
@@ -338,23 +336,20 @@ tracked_companies:
     enabled: true
 
   - name: Twilio
-    careers_url: https://www.twilio.com/en-us/company/jobs
-    scan_method: websearch
-    scan_query: 'site:twilio.com/company/jobs "AI" OR "Voice" "Solutions" OR "Architect"'
+    careers_url: https://job-boards.greenhouse.io/twilio
+    api: https://boards-api.greenhouse.io/v1/boards/twilio/jobs
     notes: "Voice/messaging infrastructure."
     enabled: true
 
   - name: Dialpad
-    careers_url: https://www.dialpad.com/careers
-    scan_method: websearch
-    scan_query: '"dialpad" "AI" "Solutions" OR "Engineer" site:job-boards.greenhouse.io OR site:jobs.ashbyhq.com'
+    careers_url: https://job-boards.greenhouse.io/dialpad
+    api: https://boards-api.greenhouse.io/v1/boards/dialpad/jobs
     notes: "Voice AI for business comms."
     enabled: true
 
   - name: Gong
-    careers_url: https://www.gong.io/careers
-    scan_method: websearch
-    scan_query: 'site:gong.io/careers "AI" OR "Solutions" OR "Architect"'
+    careers_url: https://job-boards.greenhouse.io/gongio
+    api: https://boards-api.greenhouse.io/v1/boards/gongio/jobs
     notes: "Revenue intelligence with voice AI."
     enabled: true
 
@@ -396,9 +391,7 @@ tracked_companies:
     enabled: true
 
   - name: Speechmatics
-    careers_url: https://www.speechmatics.com/company/careers
-    scan_method: websearch
-    scan_query: '"speechmatics" careers OR jobs "engineer" OR "solutions"'
+    careers_url: https://jobs.ashbyhq.com/speechmatics
     notes: "Cambridge UK. Speech recognition platform."
     enabled: true
 
@@ -476,9 +469,7 @@ tracked_companies:
     enabled: true
 
   - name: Tinybird
-    careers_url: https://jobs.ashbyhq.com/tinybird
-    scan_method: websearch
-    scan_query: 'site:tinybird.co/careers OR site:jobs.ashbyhq.com/tinybird'
+    careers_url: https://jobs.lever.co/tinybird
     notes: "Remote. Real-time data platform."
     enabled: true
 
@@ -489,9 +480,7 @@ tracked_companies:
     notes: "Madrid/Remote. Sustainability analytics with AI."
     enabled: true
 
-  - name: Travelperk
-    careers_url: https://jobs.ashbyhq.com/travelperk
-    scan_method: websearch
-    scan_query: 'site:jobs.ashbyhq.com/travelperk'
+  - name: Perk (formerly Travelperk)
+    careers_url: https://jobs.ashbyhq.com/perk
     notes: "Barcelona. Business travel unicorn."
     enabled: true

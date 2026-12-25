@@ -36,13 +36,17 @@ Thanks for your interest in contributing! Career-Ops is built with Claude Code, 
 ## Development
 
 ```bash
+# Tests
+npm test
+cd dashboard && go vet ./... && go test ./... && cd ..
+
 # Scripts
 node verify-pipeline.mjs     # Health check
 node cv-sync-check.mjs        # Config check
 
 # Dashboard
 cd dashboard && go build -o career-dashboard .
-./career-dashboard --path .
+./career-dashboard --path ..
 ```
 
 ## Need Help?

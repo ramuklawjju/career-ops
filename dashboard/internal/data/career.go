@@ -14,33 +14,40 @@ import (
 var (
 	reReportLink     = regexp.MustCompile(`\[(\d+)\]\(([^)]+)\)`)
 	reScoreValue     = regexp.MustCompile(`(\d+\.?\d*)/5`)
-	reArchetype      = regexp.MustCompile(`(?i)\*\*Arquetipo(?:\s+detectado)?\*\*\s*\|\s*(.+)`)
+	reArchetype      = regexp.MustCompile(`(?i)\*\*(?:Arquetipo|Archetype)(?:\s+(?:detectado|detected))?\*\*\s*\|\s*(.+)`)
 	reTlDr           = regexp.MustCompile(`(?i)\*\*TL;DR\*\*\s*\|\s*(.+)`)
 	reTlDrColon      = regexp.MustCompile(`(?i)\*\*TL;DR:\*\*\s*(.+)`)
 	reRemote         = regexp.MustCompile(`(?i)\*\*Remote\*\*\s*\|\s*(.+)`)
 	reComp           = regexp.MustCompile(`(?i)\*\*Comp\*\*\s*\|\s*(.+)`)
-	reArchetypeColon = regexp.MustCompile(`(?i)\*\*Arquetipo:\*\*\s*(.+)`)
+	reArchetypeColon = regexp.MustCompile(`(?i)\*\*(?:Arquetipo|Archetype):\*\*\s*(.+)`)
 	reReportURL      = regexp.MustCompile(`(?m)^\*\*URL:\*\*\s*(https?://\S+)`)
 	reBatchID        = regexp.MustCompile(`(?m)^\*\*Batch ID:\*\*\s*(\d+)`)
 )
 
-// ParseApplications reads applications.md and returns parsed applications.
-// It tries both {path}/applications.md and {path}/data/applications.md for compatibility.
-func ParseApplications(careerOpsPath string) []model.CareerApplication {
-	filePath := filepath.Join(careerOpsPath, "applications.md")
-	content, err := os.ReadFile(filePath)
-	if err != nil {
-		// Fallback: try data/ subdirectory
-		filePath = filepath.Join(careerOpsPath, "data", "applications.md")
-		content, err = os.ReadFile(filePath)
-		if err != nil {
-			return nil
+// applicationsFile returns the tracker path. data/applications.md is the standard
+// layout and applications.md in the root is the old one, same as lib/tracker.mjs.
+func applicationsFile(careerOpsPath string) string {
+	standard := filepath.Join(careerOpsPath, "data", "applications.md")
+	legacy := filepath.Join(careerOpsPath, "applications.md")
+	if _, err := os.Stat(standard); err != nil {
+		if _, err := os.Stat(legacy); err == nil {
+			return legacy
 		}
+	}
+	return standard
+}
+
+// ParseApplications reads applications.md and returns parsed applications.
+// It returns nil only when the tracker cannot be read; an empty tracker gives an
+// empty slice.
+func ParseApplications(careerOpsPath string) []model.CareerApplication {
+	content, err := os.ReadFile(applicationsFile(careerOpsPath))
+	if err != nil {
+		return nil
 	}
 
 	lines := strings.Split(string(content), "\n")
-	var apps []model.CareerApplication
-	num := 0
+	apps := []model.CareerApplication{}
 
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
@@ -74,7 +81,10 @@ func ParseApplications(careerOpsPath string) []model.CareerApplication {
 			continue
 		}
 
-		num++
+		num, err := strconv.Atoi(fields[0])
+		if err != nil {
+			continue
+		}
 		app := model.CareerApplication{
 			Number:  num,
 			Date:    fields[1],
@@ -280,8 +290,10 @@ func loadJobURLs(careerOpsPath string) map[string]string {
 
 // enrichFromScanHistory fills JobURL from scan-history.tsv by matching company name.
 func enrichFromScanHistory(careerOpsPath string, apps []model.CareerApplication) {
-	scanPath := filepath.Join(careerOpsPath, "scan-history.tsv")
-	scanData, err := os.ReadFile(scanPath)
+	scanData, err := os.ReadFile(filepath.Join(careerOpsPath, "data", "scan-history.tsv"))
+	if err != nil {
+		scanData, err = os.ReadFile(filepath.Join(careerOpsPath, "scan-history.tsv"))
+	}
 	if err != nil {
 		return
 	}
@@ -475,7 +487,7 @@ func NormalizeStatus(raw string) string {
 
 	switch {
 	// Most restrictive first — accepts both English and Spanish
-	case strings.Contains(s, "no aplicar") || strings.Contains(s, "no_aplicar") || s == "skip" || strings.Contains(s, "geo blocker"):
+	case strings.Contains(s, "no aplicar") || strings.Contains(s, "no_aplicar") || s == "skip" || s == "monitor" || strings.Contains(s, "geo blocker"):
 		return "skip"
 	case strings.Contains(s, "interview") || strings.Contains(s, "entrevista"):
 		return "interview"
@@ -488,9 +500,9 @@ func NormalizeStatus(raw string) string {
 	case strings.Contains(s, "rejected") || strings.Contains(s, "rechazado") || s == "rechazada":
 		return "rejected"
 	case strings.Contains(s, "discarded") || strings.Contains(s, "descartado") || s == "descartada" || s == "cerrada" || s == "cancelada" ||
-		strings.HasPrefix(s, "duplicado") || strings.HasPrefix(s, "dup"):
+		strings.HasPrefix(s, "duplicado") || strings.HasPrefix(s, "dup") || strings.HasPrefix(s, "repost"):
 		return "discarded"
-	case strings.Contains(s, "evaluated") || strings.Contains(s, "evaluada") || s == "condicional" || s == "hold" || s == "monitor" || s == "evaluar" || s == "verificar":
+	case strings.Contains(s, "evaluated") || strings.Contains(s, "evaluada") || s == "condicional" || s == "hold" || s == "evaluar" || s == "verificar":
 		return "evaluated"
 	default:
 		return s
@@ -528,48 +540,56 @@ func LoadReportSummary(careerOpsPath, reportPath string) (archetype, tldr, remot
 	}
 
 	// Truncate long fields
-	if len(tldr) > 120 {
-		tldr = tldr[:117] + "..."
-	}
+	tldr = Truncate(tldr, 120)
 
 	return
 }
 
+// Truncate shortens s to at most limit characters without cutting a multi-byte
+// character in half.
+func Truncate(s string, limit int) string {
+	r := []rune(s)
+	if len(r) <= limit {
+		return s
+	}
+	if limit <= 3 {
+		return string(r[:max(limit, 0)])
+	}
+	return string(r[:limit-3]) + "..."
+}
+
 // UpdateApplicationStatus updates the status of an application in applications.md.
 func UpdateApplicationStatus(careerOpsPath string, app model.CareerApplication, newStatus string) error {
-	filePath := filepath.Join(careerOpsPath, "applications.md")
+	filePath := applicationsFile(careerOpsPath)
 	content, err := os.ReadFile(filePath)
 	if err != nil {
 		return err
 	}
 
 	lines := strings.Split(string(content), "\n")
-	found := false
-
 	for i, line := range lines {
-		if !strings.HasPrefix(strings.TrimSpace(line), "|") {
+		// "| num | date | company | role | score | status | ..." puts num in cell 1
+		// and status in cell 6. Only that cell is replaced: the status word can also
+		// appear elsewhere, as in the role "Applied AI Engineer".
+		cells := strings.Split(line, "|")
+		if len(cells) < 9 || strings.TrimSpace(cells[0]) != "" {
 			continue
 		}
-		// Match by report number
-		if app.ReportNumber != "" && strings.Contains(line, fmt.Sprintf("[%s]", app.ReportNumber)) {
-			// Replace the status field
-			lines[i] = replaceStatusInLine(line, app.Status, newStatus)
-			found = true
-			break
+		num, err := strconv.Atoi(strings.TrimSpace(cells[1]))
+		if err != nil || num != app.Number || strings.TrimSpace(cells[3]) != app.Company {
+			continue
 		}
+		cells[6] = " " + newStatus + " "
+		lines[i] = strings.Join(cells, "|")
+
+		// Write to a temporary file first so a crash cannot truncate the tracker
+		tmp := filePath + ".tmp"
+		if err := os.WriteFile(tmp, []byte(strings.Join(lines, "\n")), 0644); err != nil {
+			return err
+		}
+		return os.Rename(tmp, filePath)
 	}
-
-	if !found {
-		return fmt.Errorf("application not found: report %s", app.ReportNumber)
-	}
-
-	return os.WriteFile(filePath, []byte(strings.Join(lines, "\n")), 0644)
-}
-
-// replaceStatusInLine replaces the old status with new status in a table line.
-func replaceStatusInLine(line, oldStatus, newStatus string) string {
-	// Case-insensitive replacement of the status field
-	return strings.Replace(line, oldStatus, newStatus, 1)
+	return fmt.Errorf("#%d %s not found in %s", app.Number, app.Company, filePath)
 }
 
 // cleanTableCell removes trailing pipes and whitespace from a table cell value.

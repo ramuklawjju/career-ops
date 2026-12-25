@@ -41,7 +41,7 @@ Sección de **gaps** con estrategia de mitigación para cada uno. Para cada gap:
 ## Bloque C — Nivel y Estrategia
 
 1. **Nivel detectado** en el JD vs **nivel natural del candidato para ese arquetipo**
-2. **Plan "vender senior sin mentir"**: frases específicas adaptadas al arquetipo, logros concretos a destacar, cómo posicionar la experiencia de founder como ventaja
+2. **Plan "vender senior sin mentir"**: frases específicas adaptadas al arquetipo, logros concretos a destacar, cómo posicionar el `exit_story` de `config/profile.yml` como ventaja
 3. **Plan "si me downlevelan"**: aceptar si comp es justa, negociar review a 6 meses, criterios de promoción claros
 
 ## Bloque D — Comp y Demanda
@@ -83,7 +83,7 @@ The **Reflection** column captures what was learned or what would be done differ
 
 Incluir también:
 - 1 case study recomendado (cuál de sus proyectos presentar y cómo)
-- Preguntas red-flag y cómo responderlas (ej: "¿por qué vendiste tu empresa?", "¿tienes equipo de reports?")
+- Preguntas red-flag y cómo responderlas (ej: "¿por qué dejas tu puesto actual?", "¿tienes equipo de reports?")
 
 ---
 
@@ -107,6 +107,7 @@ Guardar evaluación completa en `reports/{###}-{company-slug}-{YYYY-MM-DD}.md`.
 **Fecha:** {YYYY-MM-DD}
 **Arquetipo:** {detectado}
 **Score:** {X/5}
+**URL:** {URL de la oferta original}
 **PDF:** {ruta o pendiente}
 
 ---
@@ -140,18 +141,13 @@ Guardar evaluación completa en `reports/{###}-{company-slug}-{YYYY-MM-DD}.md`.
 
 ### 2. Registrar en tracker
 
-**SIEMPRE** registrar en `data/applications.md`:
-- Siguiente número secuencial
-- Fecha actual
-- Empresa
-- Rol
-- Score: promedio de match (1-5)
-- Estado: `Evaluada`
-- PDF: ❌ (o ✅ si auto-pipeline generó PDF)
-- Report: link relativo al report .md (ej: `[001](reports/001-company-2026-01-01.md)`)
+**NUNCA** añadir filas a mano en `data/applications.md`. Escribir una línea TSV en `batch/tracker-additions/{###}-{company-slug}.tsv` con 9 columnas separadas por tabs (status ANTES de score):
 
-**Formato del tracker:**
-
-```markdown
-| # | Fecha | Empresa | Rol | Score | Estado | PDF | Report |
 ```
+{num}\t{YYYY-MM-DD}\t{empresa}\t{rol}\tEvaluated\t{X.X}/5\t{✅|❌}\t[{###}](reports/{###}-{company-slug}-{YYYY-MM-DD}.md)\t{nota de 1 frase}
+```
+
+- `{num}`: número del report sin ceros a la izquierda. Si ya está ocupado, el merge asigna el siguiente libre.
+- PDF: ❌ (o ✅ si auto-pipeline generó PDF)
+
+Después ejecutar `node merge-tracker.mjs`. El merge detecta duplicados (misma empresa + rol) y actualiza la fila existente si el nuevo score es mayor.

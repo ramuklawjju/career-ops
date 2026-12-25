@@ -71,6 +71,6 @@ Save hooks in `.claude/settings.json`.
 ## States (templates/states.yml)
 
 The canonical states rarely need changing. If you add new states, update:
-1. `templates/states.yml`
-2. `normalize-statuses.mjs` (alias mappings)
-3. `modes/_shared.md` (any references)
+1. `templates/states.yml` (labels and aliases; the scripts read them from here)
+2. `dashboard/internal/data/career.go` (`NormalizeStatus`) and `dashboard/internal/ui/screens/pipeline.go`
+3. `modes/tracker.md` and `batch/batch-prompt.md`

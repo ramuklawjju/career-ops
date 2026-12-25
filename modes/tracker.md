@@ -4,14 +4,14 @@ Lee y muestra `data/applications.md`.
 
 **Formato del tracker:**
 ```markdown
-| # | Fecha | Empresa | Rol | Score | Estado | PDF | Report |
+| # | Date | Company | Role | Score | Status | PDF | Report | Notes |
 ```
 
-Estados posibles: `Evaluada` → `Aplicado` → `Respondido` → `Contacto` → `Entrevista` → `Oferta` / `Rechazada` / `Descartada` / `NO APLICAR`
+Estados canónicos (fuente: `templates/states.yml`): `Evaluated` → `Applied` → `Responded` → `Interview` → `Offer` / `Rejected` / `Discarded` / `SKIP`
 
-- `Aplicado` = el candidato envió su candidatura
-- `Respondido` = Un recruiter/empresa contactó y el candidato respondió (inbound)
-- `Contacto` = El candidato contactó proactivamente a alguien de la empresa (outbound, ej: LinkedIn power move)
+- `Applied` = el candidato envió su candidatura
+- `Responded` = la empresa ha respondido (aún sin entrevista)
+- Outreach proactivo (LinkedIn power move): no es un estado, anotarlo en la columna Notes
 
 Si el usuario pide actualizar un estado, editar la fila correspondiente.
 

@@ -52,19 +52,12 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case screens.PipelineUpdateStatusMsg:
-		err := data.UpdateApplicationStatus(msg.CareerOpsPath, msg.App, msg.NewStatus)
-		if err != nil {
+		if err := data.UpdateApplicationStatus(msg.CareerOpsPath, msg.App, msg.NewStatus); err != nil {
+			m.pipeline.SetError("Status not saved: " + err.Error())
 			return m, nil
 		}
 		apps := data.ParseApplications(m.careerOpsPath)
-		metrics := data.ComputeMetrics(apps)
-		old := m.pipeline
-		m.pipeline = screens.NewPipelineModel(
-			theme.NewTheme("catppuccin-mocha"),
-			apps, metrics, m.careerOpsPath,
-			old.Width(), old.Height(),
-		)
-		m.pipeline.CopyReportCache(&old)
+		m.pipeline.Reload(apps, data.ComputeMetrics(apps))
 		return m, nil
 
 	case screens.PipelineOpenReportMsg:
@@ -87,10 +80,10 @@ func (m appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			switch runtime.GOOS {
 			case "darwin":
 				cmd = exec.Command("open", url)
-			case "linux":
-				cmd = exec.Command("xdg-open", url)
+			case "windows":
+				cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
 			default:
-				cmd = exec.Command("open", url)
+				cmd = exec.Command("xdg-open", url)
 			}
 			_ = cmd.Start()
 			return nil

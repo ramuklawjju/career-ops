@@ -1,192 +1,66 @@
 #!/usr/bin/env node
 /**
- * dedup-tracker.mjs — Remove duplicate entries from applications.md
+ * dedup-tracker.mjs: remove duplicate rows from applications.md
  *
- * Groups by normalized company + fuzzy role match.
- * Keeps entry with highest score. If discarded entry had more advanced status,
- * preserves that status. Merges notes.
+ * Two rows are duplicates only when company and role match (see sameOffer in
+ * lib/tracker.mjs). The highest score is kept, the most advanced status wins,
+ * and notes from removed rows are carried over.
  *
- * Run: node career-ops/dedup-tracker.mjs [--dry-run]
+ * Run: node dedup-tracker.mjs [--dry-run]
  */
 
-import { readFileSync, writeFileSync, copyFileSync, existsSync } from 'fs';
-import { join } from 'path';
+import { existsSync } from 'fs';
+import {
+  APPS_FILE, canonicalStatus, formatRow, parseRow, parseScore, readLines, sameOffer, writeTracker,
+} from './lib/tracker.mjs';
 
-const CAREER_OPS = new URL('.', import.meta.url).pathname;
-// Support both layouts: data/applications.md (boilerplate) and applications.md (original)
-const APPS_FILE = existsSync(join(CAREER_OPS, 'data/applications.md'))
-  ? join(CAREER_OPS, 'data/applications.md')
-  : join(CAREER_OPS, 'applications.md');
 const DRY_RUN = process.argv.includes('--dry-run');
 
-// Status advancement order (higher = more advanced in pipeline)
-// Aplicado > Rechazado because active application > terminal state
+// Higher = further along. An active application outranks a terminal state.
 const STATUS_RANK = {
-  'no aplicar': 0,
-  'descartado': 0,
-  'rechazado': 1,  // Terminal — below active states
-  'evaluada': 2,
-  'aplicado': 3,
-  'respondido': 4,
-  'entrevista': 5,
-  'oferta': 6,
+  SKIP: 0, Discarded: 0, Rejected: 1, Evaluated: 2, Applied: 3, Responded: 4, Interview: 5, Offer: 6,
 };
+const rank = row => STATUS_RANK[canonicalStatus(row.status)] ?? 0;
 
-function normalizeCompany(name) {
-  return name.toLowerCase()
-    .replace(/[()]/g, '')
-    .replace(/\s+/g, ' ')
-    .replace(/[^a-z0-9 ]/g, '')
-    .trim();
-}
-
-function normalizeRole(role) {
-  return role.toLowerCase()
-    .replace(/[()]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .replace(/[^a-z0-9 /]/g, '')
-    .trim();
-}
-
-function roleMatch(a, b) {
-  const wordsA = normalizeRole(a).split(/\s+/).filter(w => w.length > 3);
-  const wordsB = normalizeRole(b).split(/\s+/).filter(w => w.length > 3);
-  const overlap = wordsA.filter(w => wordsB.some(wb => wb.includes(w) || w.includes(wb)));
-  return overlap.length >= 2;
-}
-
-function parseScore(s) {
-  const m = s.replace(/\*\*/g, '').match(/([\d.]+)/);
-  return m ? parseFloat(m[1]) : 0;
-}
-
-function parseAppLine(line) {
-  const parts = line.split('|').map(s => s.trim());
-  if (parts.length < 9) return null;
-  const num = parseInt(parts[1]);
-  if (isNaN(num)) return null;
-  return {
-    num,
-    date: parts[2],
-    company: parts[3],
-    role: parts[4],
-    score: parts[5],
-    status: parts[6],
-    pdf: parts[7],
-    report: parts[8],
-    notes: parts[9] || '',
-    raw: line,
-  };
-}
-
-// Read
 if (!existsSync(APPS_FILE)) {
   console.log('No applications.md found. Nothing to dedup.');
   process.exit(0);
 }
-const content = readFileSync(APPS_FILE, 'utf-8');
-const lines = content.split('\n');
 
-// Parse all entries
-const entries = [];
-const entryLineMap = new Map(); // num → line index
+const lines = readLines();
+const clusters = [];
+lines.forEach((line, index) => {
+  const row = parseRow(line);
+  if (!row) return;
+  const cluster = clusters.find(c => sameOffer(c[0].row, row));
+  if (cluster) cluster.push({ row, index });
+  else clusters.push([{ row, index }]);
+});
 
-for (let i = 0; i < lines.length; i++) {
-  if (!lines[i].startsWith('|')) continue;
-  const app = parseAppLine(lines[i]);
-  if (app && app.num > 0) {
-    entries.push(app);
-    entryLineMap.set(app.num, i);
+const remove = new Set();
+for (const cluster of clusters) {
+  if (cluster.length < 2) continue;
+  cluster.sort((a, b) => parseScore(b.row.score) - parseScore(a.row.score));
+  const [keeper, ...dups] = cluster;
+  const furthest = cluster.reduce((best, e) => (rank(e.row) > rank(best.row) ? e : best));
+
+  if (furthest !== keeper) {
+    console.log(`📝 #${keeper.row.num}: status set to "${furthest.row.status}" (from #${furthest.row.num})`);
+  }
+  const notes = [...new Set(cluster.map(e => e.row.notes).filter(Boolean))].join(' / ');
+  const pdf = cluster.some(e => e.row.pdf.includes('✅')) ? '✅' : keeper.row.pdf;
+  lines[keeper.index] = formatRow({ ...keeper.row, status: furthest.row.status, pdf, notes });
+
+  for (const { row, index } of dups) {
+    remove.add(index);
+    console.log(`🗑️  Remove #${row.num} (${row.company} - ${row.role}, ${row.score}), kept #${keeper.row.num} (${keeper.row.score})`);
   }
 }
 
-console.log(`📊 ${entries.length} entries loaded`);
-
-// Group by company+role
-const groups = new Map();
-for (const entry of entries) {
-  const key = normalizeCompany(entry.company);
-  if (!groups.has(key)) groups.set(key, []);
-  groups.get(key).push(entry);
-}
-
-// Find duplicates
-let removed = 0;
-const linesToRemove = new Set();
-
-for (const [company, companyEntries] of groups) {
-  if (companyEntries.length < 2) continue;
-
-  // Within same company, find role matches
-  const processed = new Set();
-  for (let i = 0; i < companyEntries.length; i++) {
-    if (processed.has(i)) continue;
-    const cluster = [companyEntries[i]];
-    processed.add(i);
-
-    for (let j = i + 1; j < companyEntries.length; j++) {
-      if (processed.has(j)) continue;
-      if (roleMatch(companyEntries[i].role, companyEntries[j].role)) {
-        cluster.push(companyEntries[j]);
-        processed.add(j);
-      }
-    }
-
-    if (cluster.length < 2) continue;
-
-    // Keep the one with highest score
-    cluster.sort((a, b) => parseScore(b.score) - parseScore(a.score));
-    const keeper = cluster[0];
-
-    // Check if any removed entry has more advanced status
-    let bestStatusRank = STATUS_RANK[keeper.status.toLowerCase()] || 0;
-    let bestStatus = keeper.status;
-    for (let k = 1; k < cluster.length; k++) {
-      const rank = STATUS_RANK[cluster[k].status.toLowerCase()] || 0;
-      if (rank > bestStatusRank) {
-        bestStatusRank = rank;
-        bestStatus = cluster[k].status;
-      }
-    }
-
-    // Update keeper's status if a removed entry had a more advanced one
-    if (bestStatus !== keeper.status) {
-      const lineIdx = entryLineMap.get(keeper.num);
-      if (lineIdx !== undefined) {
-        const parts = lines[lineIdx].split('|').map(s => s.trim());
-        parts[6] = bestStatus;
-        lines[lineIdx] = '| ' + parts.slice(1, -1).join(' | ') + ' |';
-        console.log(`  📝 #${keeper.num}: status promoted to "${bestStatus}" (from #${cluster.find(e => e.status === bestStatus)?.num})`);
-      }
-    }
-
-    // Remove duplicates
-    for (let k = 1; k < cluster.length; k++) {
-      const dup = cluster[k];
-      const lineIdx = entryLineMap.get(dup.num);
-      if (lineIdx !== undefined) {
-        linesToRemove.add(lineIdx);
-        removed++;
-        console.log(`🗑️  Remove #${dup.num} (${dup.company} — ${dup.role}, ${dup.score}) → kept #${keeper.num} (${keeper.score})`);
-      }
-    }
-  }
-}
-
-// Remove lines (in reverse order to preserve indices)
-const sortedRemoveIndices = [...linesToRemove].sort((a, b) => b - a);
-for (const idx of sortedRemoveIndices) {
-  lines.splice(idx, 1);
-}
-
-console.log(`\n📊 ${removed} duplicates removed`);
-
-if (!DRY_RUN && removed > 0) {
-  copyFileSync(APPS_FILE, APPS_FILE + '.bak');
-  writeFileSync(APPS_FILE, lines.join('\n'));
+console.log(`\n📊 ${remove.size} duplicates ${DRY_RUN ? 'found' : 'removed'}`);
+if (DRY_RUN) {
+  console.log('(dry-run, no changes written)');
+} else if (remove.size > 0) {
+  writeTracker(lines.filter((_, i) => !remove.has(i)).join('\n'));
   console.log('✅ Written to applications.md (backup: applications.md.bak)');
-} else if (DRY_RUN) {
-  console.log('(dry-run — no changes written)');
-} else {
-  console.log('✅ No duplicates found');
 }

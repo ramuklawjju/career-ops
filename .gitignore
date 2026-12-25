@@ -1,5 +1,11 @@
 # Personal data (user fills these)
+cv.md
+article-digest.md
 data/applications.md
+data/*.bak
+data/*.tmp
+applications.md
+applications.md.bak
 data/pipeline.md
 data/scan-history.tsv
 reports/*.md
@@ -9,8 +15,12 @@ output/*
 batch/logs/*
 !batch/logs/.gitkeep
 batch/batch-state.tsv
+batch/batch-state.tsv.tmp
+batch/batch-runner.pid
+batch/.state.lock/
 batch/batch-input.tsv
 batch/tracker-additions/*.tsv
+batch/tracker-additions/merged/
 !batch/tracker-additions/.gitkeep
 jds/*
 !jds/.gitkeep

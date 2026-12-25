@@ -9,7 +9,7 @@
 
 3. **Generar mensaje** con framework de 3 frases:
    - **Frase 1 (Gancho)**: Algo específico sobre su empresa o reto actual con IA (NO genérico)
-   - **Frase 2 (Prueba)**: Mayor logro cuantificable del candidato relevante para ESE rol (ej: "I built an AI agent handling 90% of customer service at my company before selling it")
+   - **Frase 2 (Prueba)**: Mayor logro cuantificable del candidato relevante para ESE rol (leído de `cv.md` / `article-digest.md`, formato: "I built [X] that [métrica real]")
    - **Frase 3 (Propuesta)**: Charla rápida, sin presión ("Would love to chat about [tema específico] for 15 min")
 
 4. **Versiones**:
