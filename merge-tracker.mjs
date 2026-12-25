@@ -1,326 +1,180 @@
 #!/usr/bin/env node
 /**
- * merge-tracker.mjs — Merge batch tracker additions into applications.md
+ * merge-tracker.mjs: merge batch/tracker-additions/*.tsv into applications.md
  *
- * Handles multiple TSV formats:
- * - 9-col: num\tdate\tcompany\trole\tstatus\tscore\tpdf\treport\tnotes
- * - 8-col: num\tdate\tcompany\trole\tstatus\tscore\tpdf\treport (no notes)
- * - Pipe-delimited (markdown table row): | col | col | ... |
+ * Accepted formats, one entry per line:
+ * - 9-col TSV: num, date, company, role, status, score, pdf, report, notes
+ * - 8-col TSV: same without notes
+ * - Markdown table row: | num | date | company | role | score | status | ... |
  *
- * Dedup: company normalized + role fuzzy match + report number match
- * If duplicate with higher score → update in-place, update report link
- * Validates status against states.yml (rejects non-canonical, logs warning)
+ * An addition is a duplicate when company and role match an existing row, or when
+ * the company and report number match. A higher score updates the row in place.
+ * A clash on the tracker number alone is not a duplicate: parallel workers can
+ * pick the same number, so the addition gets the next free one.
  *
- * Run: node career-ops/merge-tracker.mjs [--dry-run] [--verify]
+ * Files that cannot be parsed stay in tracker-additions/ so nothing is lost.
+ *
+ * Run: node merge-tracker.mjs [--dry-run] [--verify]
  */
 
-import { readFileSync, writeFileSync, readdirSync, mkdirSync, renameSync, existsSync } from 'fs';
-import { join, basename } from 'path';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync } from 'fs';
+import { execFileSync } from 'child_process';
+import { join } from 'path';
+import { fileURLToPath } from 'url';
+import {
+  ADDITIONS_DIR, APPS_FILE, EMPTY_TRACKER, canonicalStatus, formatRow, normalizeCompany,
+  parseRow, parseScore, readLines, reportNumber, sameOffer, writeTracker,
+} from './lib/tracker.mjs';
 
-const CAREER_OPS = new URL('.', import.meta.url).pathname;
-// Support both layouts: data/applications.md (boilerplate) and applications.md (original)
-const APPS_FILE = existsSync(join(CAREER_OPS, 'data/applications.md'))
-  ? join(CAREER_OPS, 'data/applications.md')
-  : join(CAREER_OPS, 'applications.md');
-const ADDITIONS_DIR = join(CAREER_OPS, 'batch/tracker-additions');
 const MERGED_DIR = join(ADDITIONS_DIR, 'merged');
 const DRY_RUN = process.argv.includes('--dry-run');
 const VERIFY = process.argv.includes('--verify');
 
-// Canonical states and aliases
-const CANONICAL_STATES = ['Evaluada', 'Aplicado', 'Respondido', 'Entrevista', 'Oferta', 'Rechazado', 'Descartado', 'NO APLICAR'];
+const isScore = s => /^\d+(\.\d+)?\/5$/.test(s) || s === 'N/A' || s === 'DUP';
 
-function validateStatus(status) {
-  const clean = status.replace(/\*\*/g, '').replace(/\s+\d{4}-\d{2}-\d{2}.*$/, '').trim();
-  const lower = clean.toLowerCase();
-
-  for (const valid of CANONICAL_STATES) {
-    if (valid.toLowerCase() === lower) return valid;
-  }
-
-  // Aliases
-  const aliases = {
-    'enviada': 'Aplicado', 'aplicada': 'Aplicado', 'applied': 'Aplicado', 'sent': 'Aplicado',
-    'cerrada': 'Descartado', 'descartada': 'Descartado', 'cancelada': 'Descartado',
-    'rechazada': 'Rechazado',
-    'no aplicar': 'NO APLICAR', 'no_aplicar': 'NO APLICAR', 'skip': 'NO APLICAR', 'monitor': 'NO APLICAR',
-    'condicional': 'Evaluada', 'hold': 'Evaluada', 'evaluar': 'Evaluada', 'verificar': 'Evaluada',
-    'geo blocker': 'NO APLICAR',
-  };
-
-  if (aliases[lower]) return aliases[lower];
-
-  // DUPLICADO/Repost → Descartado
-  if (/^(duplicado|dup|repost)/i.test(lower)) return 'Descartado';
-
-  console.warn(`⚠️  Non-canonical status "${status}" → defaulting to "Evaluada"`);
-  return 'Evaluada';
-}
-
-function normalizeCompany(name) {
-  return name.toLowerCase().replace(/[^a-z0-9]/g, '');
-}
-
-function roleFuzzyMatch(a, b) {
-  const wordsA = a.toLowerCase().split(/\s+/).filter(w => w.length > 3);
-  const wordsB = b.toLowerCase().split(/\s+/).filter(w => w.length > 3);
-  const overlap = wordsA.filter(w => wordsB.some(wb => wb.includes(w) || w.includes(wb)));
-  return overlap.length >= 2;
-}
-
-function extractReportNum(reportStr) {
-  const m = reportStr.match(/\[(\d+)\]/);
-  return m ? parseInt(m[1]) : null;
-}
-
-function parseScore(s) {
-  const m = s.replace(/\*\*/g, '').match(/([\d.]+)/);
-  return m ? parseFloat(m[1]) : 0;
-}
-
-function parseAppLine(line) {
-  const parts = line.split('|').map(s => s.trim());
-  if (parts.length < 9) return null;
-  const num = parseInt(parts[1]);
-  if (isNaN(num) || num === 0) return null;
-  return {
-    num, date: parts[2], company: parts[3], role: parts[4],
-    score: parts[5], status: parts[6], pdf: parts[7], report: parts[8],
-    notes: parts[9] || '', raw: line,
-  };
-}
-
-/**
- * Parse a TSV file content into a structured addition object.
- * Handles: 9-col TSV, 8-col TSV, pipe-delimited markdown.
- */
-function parseTsvContent(content, filename) {
-  content = content.trim();
-  if (!content) return null;
-
-  let parts;
-  let addition;
-
-  // Detect pipe-delimited (markdown table row)
-  if (content.startsWith('|')) {
-    parts = content.split('|').map(s => s.trim()).filter(Boolean);
-    if (parts.length < 8) {
-      console.warn(`⚠️  Skipping malformed pipe-delimited ${filename}: ${parts.length} fields`);
+function parseAddition(line, file) {
+  let entry;
+  if (line.startsWith('|')) {
+    entry = parseRow(line);
+    if (!entry) {
+      console.warn(`⚠️  ${file}: malformed table row`);
       return null;
     }
-    // Format: num | date | company | role | score | status | pdf | report | notes
-    addition = {
-      num: parseInt(parts[0]),
-      date: parts[1],
-      company: parts[2],
-      role: parts[3],
-      score: parts[4],
-      status: validateStatus(parts[5]),
-      pdf: parts[6],
-      report: parts[7],
-      notes: parts[8] || '',
-    };
   } else {
-    // Tab-separated
-    parts = content.split('\t');
+    // Workers sometimes write the two characters "\t" instead of a real tab
+    const parts = (line.includes('\t') ? line.split('\t') : line.split('\\t')).map(s => s.trim());
     if (parts.length < 8) {
-      console.warn(`⚠️  Skipping malformed TSV ${filename}: ${parts.length} fields`);
+      console.warn(`⚠️  ${file}: expected at least 8 columns, got ${parts.length}`);
       return null;
     }
-
-    // Detect column order: some TSVs have (status, score), others have (score, status)
-    // Heuristic: if col4 looks like a score and col5 looks like a status, they're swapped
-    const col4 = parts[4].trim();
-    const col5 = parts[5].trim();
-    const col4LooksLikeScore = /^\d+\.?\d*\/5$/.test(col4) || col4 === 'N/A' || col4 === 'DUP';
-    const col5LooksLikeScore = /^\d+\.?\d*\/5$/.test(col5) || col5 === 'N/A' || col5 === 'DUP';
-    const col4LooksLikeStatus = /^(evaluada|aplicado|respondido|entrevista|oferta|rechazado|descartado|no aplicar|cerrada|duplicado|repost|condicional|hold|monitor)/i.test(col4);
-    const col5LooksLikeStatus = /^(evaluada|aplicado|respondido|entrevista|oferta|rechazado|descartado|no aplicar|cerrada|duplicado|repost|condicional|hold|monitor)/i.test(col5);
-
-    let statusCol, scoreCol;
-    if (col4LooksLikeStatus && !col4LooksLikeScore) {
-      // Standard format: col4=status, col5=score
-      statusCol = col4; scoreCol = col5;
-    } else if (col4LooksLikeScore && col5LooksLikeStatus) {
-      // Swapped format: col4=score, col5=status
-      statusCol = col5; scoreCol = col4;
-    } else if (col5LooksLikeScore && !col4LooksLikeScore) {
-      // col5 is definitely score → col4 must be status
-      statusCol = col4; scoreCol = col5;
-    } else {
-      // Default: standard format (status before score)
-      statusCol = col4; scoreCol = col5;
-    }
-
-    addition = {
-      num: parseInt(parts[0]),
-      date: parts[1],
-      company: parts[2],
-      role: parts[3],
-      status: validateStatus(statusCol),
-      score: scoreCol,
-      pdf: parts[6],
-      report: parts[7],
-      notes: parts[8] || '',
+    const swapped = isScore(parts[4]) && !isScore(parts[5]);
+    entry = {
+      num: /^\d+$/.test(parts[0]) ? parseInt(parts[0], 10) : 0,
+      date: parts[1], company: parts[2], role: parts[3],
+      status: swapped ? parts[5] : parts[4],
+      score: swapped ? parts[4] : parts[5],
+      pdf: parts[6], report: parts[7], notes: parts.slice(8).join(' '),
     };
   }
-
-  if (isNaN(addition.num) || addition.num === 0) {
-    console.warn(`⚠️  Skipping ${filename}: invalid entry number`);
+  if (!entry.num || !entry.company || !entry.role) {
+    console.warn(`⚠️  ${file}: missing entry number, company or role`);
     return null;
   }
-
-  return addition;
+  const status = canonicalStatus(entry.status);
+  if (!status) console.warn(`⚠️  ${file}: unknown status "${entry.status}", using "Evaluated"`);
+  return { ...entry, status: status || 'Evaluated' };
 }
 
-// ---- Main ----
-
-// Read applications.md
-if (!existsSync(APPS_FILE)) {
-  console.log('No applications.md found. Nothing to merge into.');
-  process.exit(0);
-}
-const appContent = readFileSync(APPS_FILE, 'utf-8');
-const appLines = appContent.split('\n');
-const existingApps = [];
-let maxNum = 0;
-
-for (const line of appLines) {
-  if (line.startsWith('|') && !line.includes('---') && !line.includes('Empresa')) {
-    const app = parseAppLine(line);
-    if (app) {
-      existingApps.push(app);
-      if (app.num > maxNum) maxNum = app.num;
-    }
+/** Never overwrite an earlier merged file: batch IDs restart from 1. */
+function archivePath(file) {
+  let target = join(MERGED_DIR, file);
+  for (let i = 2; existsSync(target); i++) {
+    target = join(MERGED_DIR, file.replace(/\.tsv$/, `-${i}.tsv`));
   }
+  return target;
 }
 
-console.log(`📊 Existing: ${existingApps.length} entries, max #${maxNum}`);
-
-// Read tracker additions
-if (!existsSync(ADDITIONS_DIR)) {
-  console.log('No tracker-additions directory found.');
-  process.exit(0);
-}
-
-const tsvFiles = readdirSync(ADDITIONS_DIR).filter(f => f.endsWith('.tsv'));
-if (tsvFiles.length === 0) {
+const files = existsSync(ADDITIONS_DIR)
+  ? readdirSync(ADDITIONS_DIR)
+    .filter(f => f.endsWith('.tsv'))
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+  : [];
+if (files.length === 0) {
   console.log('✅ No pending additions to merge.');
   process.exit(0);
 }
 
-// Sort files numerically for deterministic processing
-tsvFiles.sort((a, b) => {
-  const numA = parseInt(a.replace(/\D/g, '')) || 0;
-  const numB = parseInt(b.replace(/\D/g, '')) || 0;
-  return numA - numB;
+const lines = existsSync(APPS_FILE) ? readLines() : EMPTY_TRACKER.split('\n');
+const separator = lines.findIndex(l => /^\s*\|[\s:|-]+\|\s*$/.test(l) && l.includes('---'));
+if (separator < 0) {
+  console.error(`❌ No table header found in ${APPS_FILE}. Nothing merged.`);
+  process.exit(1);
+}
+
+const existing = [];
+lines.forEach((line, index) => {
+  const row = parseRow(line);
+  if (row) existing.push({ row, index });
 });
+const newEntries = [];
+const usedNums = new Set(existing.map(e => e.row.num));
+let maxNum = Math.max(0, ...usedNums);
 
-console.log(`📥 Found ${tsvFiles.length} pending additions`);
+console.log(`📊 Existing: ${existing.length} entries, max #${maxNum}`);
+console.log(`📥 Found ${files.length} pending files`);
 
-let added = 0;
-let updated = 0;
-let skipped = 0;
-const newLines = [];
+let added = 0, updated = 0, skipped = 0;
+const done = [], rejected = [];
 
-for (const file of tsvFiles) {
-  const content = readFileSync(join(ADDITIONS_DIR, file), 'utf-8').trim();
-  const addition = parseTsvContent(content, file);
-  if (!addition) { skipped++; continue; }
-
-  // Check for duplicate by:
-  // 1. Exact report number match
-  // 2. Company + role fuzzy match
-  const reportNum = extractReportNum(addition.report);
-  let duplicate = null;
-
-  if (reportNum) {
-    // Check if this report number already exists
-    duplicate = existingApps.find(app => {
-      const existingReportNum = extractReportNum(app.report);
-      return existingReportNum === reportNum;
-    });
+for (const file of files) {
+  const entries = readFileSync(join(ADDITIONS_DIR, file), 'utf-8')
+    .split(/\r?\n/).filter(l => l.trim()).map(l => parseAddition(l.trim(), file));
+  // All or nothing per file, so a retry after a manual fix cannot half-apply
+  if (entries.length === 0 || entries.includes(null)) {
+    rejected.push(file);
+    continue;
   }
 
-  if (!duplicate) {
-    // Exact entry number match
-    duplicate = existingApps.find(app => app.num === addition.num);
-  }
+  for (const add of entries) {
+    const label = `${add.company} - ${add.role}`;
+    const reportNum = reportNumber(add.report);
+    const match = [...existing, ...newEntries].find(({ row }) =>
+      sameOffer(row, add) ||
+      (reportNum !== null && reportNumber(row.report) === reportNum &&
+        normalizeCompany(row.company) === normalizeCompany(add.company)));
 
-  if (!duplicate) {
-    // Company + role fuzzy match
-    const normCompany = normalizeCompany(addition.company);
-    duplicate = existingApps.find(app => {
-      if (normalizeCompany(app.company) !== normCompany) return false;
-      return roleFuzzyMatch(addition.role, app.role);
-    });
-  }
-
-  if (duplicate) {
-    const newScore = parseScore(addition.score);
-    const oldScore = parseScore(duplicate.score);
-
-    if (newScore > oldScore) {
-      console.log(`🔄 Update: #${duplicate.num} ${addition.company} — ${addition.role} (${oldScore}→${newScore})`);
-      const lineIdx = appLines.indexOf(duplicate.raw);
-      if (lineIdx >= 0) {
-        const updatedLine = `| ${duplicate.num} | ${addition.date} | ${addition.company} | ${addition.role} | ${addition.score} | ${duplicate.status} | ${duplicate.pdf} | ${addition.report} | Re-eval ${addition.date} (${oldScore}→${newScore}). ${addition.notes} |`;
-        appLines[lineIdx] = updatedLine;
-        updated++;
+    if (match) {
+      const oldScore = parseScore(match.row.score);
+      const newScore = parseScore(add.score);
+      if (newScore <= oldScore) {
+        console.log(`⏭️  Skip: ${label} (existing #${match.row.num} ${oldScore} >= new ${newScore})`);
+        skipped++;
+        continue;
       }
+      console.log(`🔄 Update: #${match.row.num} ${label} (${oldScore} -> ${newScore})`);
+      match.row = {
+        ...add,
+        num: match.row.num,
+        status: match.row.status,
+        pdf: add.pdf.includes('✅') ? add.pdf : match.row.pdf,
+        notes: [`Re-eval ${add.date} (${oldScore} -> ${newScore}).`, add.notes, match.row.notes].filter(Boolean).join(' '),
+      };
+      match.changed = true;
+      updated++;
     } else {
-      console.log(`⏭️  Skip: ${addition.company} — ${addition.role} (existing #${duplicate.num} ${oldScore} >= new ${newScore})`);
-      skipped++;
-    }
-  } else {
-    // New entry — use the number from the TSV
-    const entryNum = addition.num > maxNum ? addition.num : ++maxNum;
-    if (addition.num > maxNum) maxNum = addition.num;
-
-    const newLine = `| ${entryNum} | ${addition.date} | ${addition.company} | ${addition.role} | ${addition.score} | ${addition.status} | ${addition.pdf} | ${addition.report} | ${addition.notes} |`;
-    newLines.push(newLine);
-    added++;
-    console.log(`➕ Add #${entryNum}: ${addition.company} — ${addition.role} (${addition.score})`);
-  }
-}
-
-// Insert new lines after the header (line index of first data row)
-if (newLines.length > 0) {
-  // Find header separator (|---|...) and insert after it
-  let insertIdx = -1;
-  for (let i = 0; i < appLines.length; i++) {
-    if (appLines[i].includes('---') && appLines[i].startsWith('|')) {
-      insertIdx = i + 1;
-      break;
+      const num = usedNums.has(add.num) ? maxNum + 1 : add.num;
+      if (num !== add.num) console.log(`🔢 #${add.num} is taken, using #${num} for ${label}`);
+      usedNums.add(num);
+      maxNum = Math.max(maxNum, num);
+      newEntries.push({ row: { ...add, num } });
+      console.log(`➕ Add #${num}: ${label} (${add.score})`);
+      added++;
     }
   }
-  if (insertIdx >= 0) {
-    appLines.splice(insertIdx, 0, ...newLines);
-  }
+  done.push(file);
 }
 
-// Write back
-if (!DRY_RUN) {
-  writeFileSync(APPS_FILE, appLines.join('\n'));
+for (const e of existing) {
+  if (e.changed) lines[e.index] = formatRow(e.row);
+}
+lines.splice(separator + 1, 0, ...newEntries.map(e => formatRow(e.row)));
 
-  // Move processed files to merged/
-  if (!existsSync(MERGED_DIR)) mkdirSync(MERGED_DIR, { recursive: true });
-  for (const file of tsvFiles) {
-    renameSync(join(ADDITIONS_DIR, file), join(MERGED_DIR, file));
-  }
-  console.log(`\n✅ Moved ${tsvFiles.length} TSVs to merged/`);
+if (!DRY_RUN && done.length > 0) {
+  if (added + updated > 0) writeTracker(lines.join('\n'));
+  mkdirSync(MERGED_DIR, { recursive: true });
+  for (const file of done) renameSync(join(ADDITIONS_DIR, file), archivePath(file));
+  console.log(`\n✅ Moved ${done.length} files to merged/`);
 }
 
-console.log(`\n📊 Summary: +${added} added, 🔄${updated} updated, ⏭️${skipped} skipped`);
-if (DRY_RUN) console.log('(dry-run — no changes written)');
+console.log(`\n📊 Summary: +${added} added, ${updated} updated, ${skipped} skipped, ${rejected.length} rejected`);
+if (rejected.length > 0) console.log(`⚠️  Left in tracker-additions/ to fix by hand: ${rejected.join(', ')}`);
+if (DRY_RUN) console.log('(dry-run, no changes written)');
 
-// Optional verify
 if (VERIFY && !DRY_RUN) {
   console.log('\n--- Running verification ---');
-  const { execSync } = await import('child_process');
   try {
-    execSync(`node ${join(CAREER_OPS, 'verify-pipeline.mjs')}`, { stdio: 'inherit' });
-  } catch (e) {
+    execFileSync(process.execPath, [fileURLToPath(new URL('verify-pipeline.mjs', import.meta.url))], { stdio: 'inherit' });
+  } catch {
     process.exit(1);
   }
 }
