@@ -14,8 +14,8 @@ PROMPT_FILE="$BATCH_DIR/batch-prompt.md"
 LOGS_DIR="$BATCH_DIR/logs"
 TRACKER_DIR="$BATCH_DIR/tracker-additions"
 REPORTS_DIR="$PROJECT_DIR/reports"
-APPLICATIONS_FILE="$PROJECT_DIR/data/applications.md"
 LOCK_FILE="$BATCH_DIR/batch-runner.pid"
+STATE_LOCK="$BATCH_DIR/.state.lock"
 
 # Defaults
 PARALLEL=1
@@ -23,6 +23,15 @@ DRY_RUN=false
 RETRY_FAILED=false
 START_FROM=0
 MAX_RETRIES=2
+SKIP_PERMISSIONS=false
+
+# What a worker may do without asking. Job pages are untrusted text, so a worker
+# gets no general shell and can only write reports, PDFs and tracker lines.
+WORKER_TOOLS=(
+  "Read" "Glob" "Grep" "WebSearch" "WebFetch"
+  "Edit(./reports/**)" "Edit(./output/**)" "Edit(./batch/tracker-additions/**)"
+  "Bash(node generate-pdf.mjs *)"
+)
 
 usage() {
   cat <<'USAGE'
@@ -37,6 +46,8 @@ Options:
   --retry-failed       Only retry offers marked as "failed" in state
   --start-from N       Start from offer ID N (skip earlier IDs)
   --max-retries N      Max retry attempts per offer (default: 2)
+  --skip-permissions   Run workers with --dangerously-skip-permissions. Job pages
+                       are untrusted, so use this only in a disposable sandbox.
   -h, --help           Show this help
 
 Files:
@@ -61,14 +72,22 @@ Examples:
 USAGE
 }
 
+need_number() {
+  if [[ ! "${2:-}" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: $1 needs a whole number"
+    exit 1
+  fi
+}
+
 # Parse arguments
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --parallel) PARALLEL="$2"; shift 2 ;;
+    --parallel) need_number "$1" "${2:-}"; PARALLEL=$((10#$2)); shift 2 ;;
     --dry-run) DRY_RUN=true; shift ;;
     --retry-failed) RETRY_FAILED=true; shift ;;
-    --start-from) START_FROM="$2"; shift 2 ;;
-    --max-retries) MAX_RETRIES="$2"; shift 2 ;;
+    --start-from) need_number "$1" "${2:-}"; START_FROM=$((10#$2)); shift 2 ;;
+    --max-retries) need_number "$1" "${2:-}"; MAX_RETRIES=$((10#$2)); shift 2 ;;
+    --skip-permissions) SKIP_PERMISSIONS=true; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1"; usage; exit 1 ;;
   esac
@@ -88,14 +107,36 @@ acquire_lock() {
       rm -f "$LOCK_FILE"
     fi
   fi
-  echo $$ > "$LOCK_FILE"
+  if ! (set -o noclobber; echo $$ > "$LOCK_FILE") 2>/dev/null; then
+    echo "ERROR: Another batch-runner has just started"
+    exit 1
+  fi
+  # Only the owner of the lock may remove it, so set the trap after taking it
+  trap release_lock EXIT
+  rmdir "$STATE_LOCK" 2>/dev/null || true
 }
 
 release_lock() {
   rm -f "$LOCK_FILE"
 }
 
-trap release_lock EXIT
+# Serialize access to the state file between parallel workers.
+# mkdir is atomic everywhere; flock does not exist on macOS.
+lock_state() {
+  local tries=0
+  until mkdir "$STATE_LOCK" 2>/dev/null; do
+    tries=$((tries + 1))
+    if (( tries > 600 )); then
+      echo "ERROR: Could not lock the state file. Remove $STATE_LOCK if no batch is running." >&2
+      return 1
+    fi
+    sleep 0.05
+  done
+}
+
+unlock_state() {
+  rmdir "$STATE_LOCK"
+}
 
 # Validate prerequisites
 check_prerequisites() {
@@ -157,6 +198,7 @@ next_report_num() {
       local basename
       basename=$(basename "$f")
       local num="${basename%%-*}"
+      [[ "$num" =~ ^[0-9]+$ ]] || continue
       num=$((10#$num)) # Remove leading zeros for arithmetic
       if (( num > max_num )); then
         max_num=$num
@@ -166,7 +208,7 @@ next_report_num() {
   # Also check state file for assigned report numbers
   if [[ -f "$STATE_FILE" ]]; then
     while IFS=$'\t' read -r _ _ _ _ _ rnum _ _ _; do
-      [[ "$rnum" == "report_num" || "$rnum" == "-" || -z "$rnum" ]] && continue
+      [[ "$rnum" =~ ^[0-9]+$ ]] || continue
       local n=$((10#$rnum))
       if (( n > max_num )); then
         max_num=$n
@@ -176,7 +218,7 @@ next_report_num() {
   printf '%03d' $((max_num + 1))
 }
 
-# Update or insert state for an offer
+# Update or insert state for an offer. Call only while holding the state lock.
 update_state() {
   local id="$1" url="$2" status="$3" started="$4" completed="$5" report_num="$6" score="$7" error="$8" retries="$9"
 
@@ -211,12 +253,16 @@ update_state() {
   mv "$tmp" "$STATE_FILE"
 }
 
+# Read a simple field from the JSON summary at the end of a worker log
+json_field() {
+  local name="$1" file="$2"
+  sed -nE "s/.*\"${name}\"[[:space:]]*:[[:space:]]*\"?([^\",}]*).*/\1/p" "$file" 2>/dev/null | tail -1
+}
+
 # Process a single offer
 process_offer() {
   local id="$1" url="$2" source="$3" notes="$4"
 
-  local report_num
-  report_num=$(next_report_num)
   local date
   date=$(date +%Y-%m-%d)
   local started_at
@@ -225,10 +271,15 @@ process_offer() {
   retries=$(get_retries "$id")
   local jd_file="/tmp/batch-jd-${id}.txt"
 
-  echo "--- Processing offer #$id: $url (report $report_num, attempt $((retries + 1)))"
-
-  # Mark as in-progress
+  # Reserve the report number and record it in one step, so that no other
+  # worker can pick the same number
+  local report_num
+  lock_state
+  report_num=$(next_report_num)
   update_state "$id" "$url" "processing" "$started_at" "-" "$report_num" "-" "-" "$retries"
+  unlock_state
+
+  echo "--- Processing offer #$id: $url (report $report_num, attempt $((retries + 1)))"
 
   # Build the prompt with placeholders replaced
   local prompt
@@ -243,20 +294,28 @@ process_offer() {
 
   # Prepare system prompt with placeholders resolved
   local resolved_prompt="$BATCH_DIR/.resolved-prompt-${id}.md"
+  # "&", "|" and "\\" are special in a sed replacement, and "&" is common in URLs
+  local safe_url
+  safe_url=$(printf '%s' "$url" | sed 's/[&|\\]/\\&/g')
   sed \
-    -e "s|{{URL}}|${url}|g" \
+    -e "s|{{URL}}|${safe_url}|g" \
     -e "s|{{JD_FILE}}|${jd_file}|g" \
     -e "s|{{REPORT_NUM}}|${report_num}|g" \
     -e "s|{{DATE}}|${date}|g" \
     -e "s|{{ID}}|${id}|g" \
     "$PROMPT_FILE" > "$resolved_prompt"
 
+  local -a permissions=(--permission-mode dontAsk --allowedTools "${WORKER_TOOLS[@]}")
+  if [[ "$SKIP_PERMISSIONS" == "true" ]]; then
+    permissions=(--dangerously-skip-permissions)
+  fi
+
   # Launch claude -p worker (uses default model from Claude Max subscription)
   local exit_code=0
   claude -p \
-    --dangerously-skip-permissions \
     --append-system-prompt-file "$resolved_prompt" \
-    "$prompt" \
+    "${permissions[@]}" \
+    -- "$prompt" \
     > "$log_file" 2>&1 || exit_code=$?
 
   # Cleanup resolved prompt
@@ -265,23 +324,33 @@ process_offer() {
   local completed_at
   completed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
-  if [[ $exit_code -eq 0 ]]; then
-    # Try to extract score from worker output
-    local score="-"
-    local score_match
-    score_match=$(grep -oP '"score":\s*[\d.]+' "$log_file" 2>/dev/null | head -1 | grep -oP '[\d.]+' || true)
-    if [[ -n "$score_match" ]]; then
-      score="$score_match"
-    fi
+  # Exit code 0 only means that claude ran. The offer is done when the worker did
+  # not report a failure and its report exists.
+  local error_msg=""
+  if (( exit_code != 0 )); then
+    error_msg="exit code $exit_code: $(tail -5 "$log_file" 2>/dev/null || true)"
+  elif [[ "$(json_field status "$log_file")" == "failed" ]]; then
+    error_msg="worker reported failure: $(json_field error "$log_file")"
+  elif ! compgen -G "$REPORTS_DIR/${report_num}-*.md" > /dev/null; then
+    error_msg="worker finished without writing report $report_num"
+  fi
 
+  if [[ -z "$error_msg" ]]; then
+    local score
+    score=$(json_field score "$log_file")
+    [[ "$score" =~ ^[0-9]+(\.[0-9]+)?$ ]] || score="-"
+
+    lock_state
     update_state "$id" "$url" "completed" "$started_at" "$completed_at" "$report_num" "$score" "-" "$retries"
-    echo "    ✅ Completed (score: $score, report: $report_num)"
+    unlock_state
+    echo "    ✅ #$id completed (score: $score, report: $report_num)"
   else
     retries=$((retries + 1))
-    local error_msg
-    error_msg=$(tail -5 "$log_file" 2>/dev/null | tr '\n' ' ' | cut -c1-200 || echo "Unknown error (exit code $exit_code)")
+    error_msg=$(printf '%s' "$error_msg" | tr '\t\r\n' '   ' | cut -c1-200)
+    lock_state
     update_state "$id" "$url" "failed" "$started_at" "$completed_at" "$report_num" "-" "$error_msg" "$retries"
-    echo "    ❌ Failed (attempt $retries, exit code $exit_code)"
+    unlock_state
+    echo "    ❌ #$id failed (attempt $retries): $error_msg"
   fi
 }
 
@@ -289,10 +358,10 @@ process_offer() {
 merge_tracker() {
   echo ""
   echo "=== Merging tracker additions ==="
-  node "$PROJECT_DIR/career-ops/merge-tracker.mjs"
+  node "$PROJECT_DIR/merge-tracker.mjs" || echo "⚠️  Merge failed. Tracker lines are still in $TRACKER_DIR"
   echo ""
   echo "=== Verifying pipeline integrity ==="
-  node "$PROJECT_DIR/career-ops/verify-pipeline.mjs" || echo "⚠️  Verification found issues (see above)"
+  node "$PROJECT_DIR/verify-pipeline.mjs" || echo "⚠️  Verification found issues (see above)"
 }
 
 # Print summary
@@ -314,7 +383,7 @@ print_summary() {
     case "$sstatus" in
       completed) completed=$((completed + 1))
         if [[ "$sscore" != "-" && -n "$sscore" ]]; then
-          score_sum=$(echo "$score_sum + $sscore" | bc 2>/dev/null || echo "$score_sum")
+          score_sum=$(awk -v a="$score_sum" -v b="$sscore" 'BEGIN { print a + b }')
           score_count=$((score_count + 1))
         fi
         ;;
@@ -327,13 +396,15 @@ print_summary() {
 
   if (( score_count > 0 )); then
     local avg
-    avg=$(echo "scale=1; $score_sum / $score_count" | bc 2>/dev/null || echo "N/A")
+    avg=$(awk -v s="$score_sum" -v n="$score_count" 'BEGIN { printf "%.1f", s / n }')
     echo "Average score: $avg/5 ($score_count scored)"
   fi
 }
 
 # Main
 main() {
+  # Workers use paths relative to the project root
+  cd "$PROJECT_DIR"
   check_prerequisites
 
   if [[ "$DRY_RUN" == "false" ]]; then
@@ -344,7 +415,7 @@ main() {
 
   # Count input offers (skip header, ignore blank lines)
   local total_input
-  total_input=$(tail -n +2 "$INPUT_FILE" | grep -c '[^[:space:]]' 2>/dev/null || true)
+  total_input=$(grep -v '^id[[:space:]]' "$INPUT_FILE" | grep -c '[^[:space:]]' || true)
   total_input="${total_input:-0}"
 
   if (( total_input == 0 )); then
@@ -363,12 +434,18 @@ main() {
   local -a pending_sources=()
   local -a pending_notes=()
 
-  while IFS=$'\t' read -r id url source notes; do
+  # "|| -n" keeps the last offer when the file has no trailing newline
+  while IFS=$'\t' read -r id url source notes || [[ -n "$id" ]]; do
     [[ "$id" == "id" ]] && continue  # skip header
+    url="${url%$'\r'}"
     [[ -z "$id" || -z "$url" ]] && continue
+    if [[ ! "$id" =~ ^[0-9]+$ ]]; then
+      echo "SKIP: \"$id\" is not a numeric offer ID"
+      continue
+    fi
 
     # Skip if before start-from
-    if (( id < START_FROM )); then
+    if (( 10#$id < START_FROM )); then
       continue
     fi
 
@@ -397,7 +474,7 @@ main() {
         local retries
         retries=$(get_retries "$id")
         if (( retries >= MAX_RETRIES )); then
-          echo "SKIP #$id: failed and max retries reached (use --retry-failed to force)"
+          echo "SKIP #$id: failed and max retries reached (raise --max-retries to try again)"
           continue
         fi
       fi
@@ -440,40 +517,13 @@ main() {
       process_offer "${pending_ids[$i]}" "${pending_urls[$i]}" "${pending_sources[$i]}" "${pending_notes[$i]}"
     done
   else
-    # Parallel processing with job control
-    local running=0
-    local -a pids=()
-    local -a pid_ids=()
-
     for i in "${!pending_ids[@]}"; do
-      # Wait if we're at parallel limit
-      while (( running >= PARALLEL )); do
-        # Wait for any child to finish
-        for j in "${!pids[@]}"; do
-          if ! kill -0 "${pids[$j]}" 2>/dev/null; then
-            wait "${pids[$j]}" 2>/dev/null || true
-            unset 'pids[j]'
-            unset 'pid_ids[j]'
-            running=$((running - 1))
-          fi
-        done
-        # Compact arrays
-        pids=("${pids[@]}")
-        pid_ids=("${pid_ids[@]}")
+      while (( $(jobs -rp | wc -l) >= PARALLEL )); do
         sleep 1
       done
-
-      # Launch worker in background
       process_offer "${pending_ids[$i]}" "${pending_urls[$i]}" "${pending_sources[$i]}" "${pending_notes[$i]}" &
-      pids+=($!)
-      pid_ids+=("${pending_ids[$i]}")
-      running=$((running + 1))
     done
-
-    # Wait for remaining workers
-    for pid in "${pids[@]}"; do
-      wait "$pid" 2>/dev/null || true
-    done
+    wait
   fi
 
   # Merge tracker additions
