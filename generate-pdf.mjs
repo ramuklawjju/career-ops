@@ -4,18 +4,33 @@
  * generate-pdf.mjs — HTML → PDF via Playwright
  *
  * Usage:
- *   node career-ops/generate-pdf.mjs <input.html> <output.pdf> [--format=letter|a4]
+ *   node generate-pdf.mjs <input.html> <output.pdf> [--format=letter|a4]
  *
- * Requires: @playwright/test (or playwright) installed.
+ * Requires: npm install && npx playwright install chromium
  * Uses Chromium headless to render the HTML and produce a clean, ATS-parseable PDF.
  */
 
 import { chromium } from 'playwright';
-import { resolve, dirname } from 'path';
-import { readFile } from 'fs/promises';
-import { fileURLToPath } from 'url';
+import { basename, dirname, join, resolve } from 'path';
+import { mkdir, readFile, writeFile } from 'fs/promises';
+import { fileURLToPath, pathToFileURL } from 'url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+
+/**
+ * Embed relative fonts/* references as data URIs. Chromium refuses to load file:// fonts
+ * into a page created with setContent, and silently falls back to a system font.
+ */
+async function embedFonts(html) {
+  const fontRef = /url\(\s*['"]?(?:\.{0,2}\/)*fonts\/([\w.-]+\.woff2)['"]?\s*\)/g;
+  const names = new Set([...html.matchAll(fontRef)].map(m => m[1]));
+  const fonts = new Map();
+  for (const name of names) {
+    const data = await readFile(join(__dirname, 'fonts', basename(name)));
+    fonts.set(name, `url('data:font/woff2;base64,${data.toString('base64')}')`);
+  }
+  return html.replace(fontRef, (_, name) => fonts.get(name));
+}
 
 async function generatePDF() {
   const args = process.argv.slice(2);
@@ -52,55 +67,48 @@ async function generatePDF() {
   console.log(`📁 Output: ${outputPath}`);
   console.log(`📏 Format: ${format.toUpperCase()}`);
 
-  // Read HTML to inject font paths as absolute file:// URLs
-  let html = await readFile(inputPath, 'utf-8');
+  const source = await readFile(inputPath, 'utf-8');
 
-  // Resolve font paths relative to career-ops/fonts/
-  const fontsDir = resolve(__dirname, 'fonts');
-  html = html.replace(
-    /url\(['"]?\.\/fonts\//g,
-    `url('file://${fontsDir}/`
-  );
-  // Close any unclosed quotes from the replacement
-  html = html.replace(
-    /file:\/\/([^'")]+)\.woff2['"]\)/g,
-    `file://$1.woff2')`
-  );
+  // A CV must never go out with raw template placeholders in it
+  const unfilled = [...new Set(source.replace(/<!--[\s\S]*?-->/g, '').match(/\{\{\w+\}\}/g) || [])];
+  if (unfilled.length > 0) {
+    throw new Error(`Unfilled template placeholders: ${unfilled.join(', ')}`);
+  }
+  const html = await embedFonts(source);
 
   const browser = await chromium.launch({ headless: true });
-  const page = await browser.newPage();
+  let pdfBuffer;
+  try {
+    const page = await browser.newPage();
 
-  // Set content with file base URL for any relative resources
-  await page.setContent(html, {
-    waitUntil: 'networkidle',
-    baseURL: `file://${dirname(inputPath)}/`,
-  });
+    // Open the file first so that relative images and links resolve against it
+    await page.goto(pathToFileURL(inputPath).href, { waitUntil: 'commit' });
+    await page.setContent(html, { waitUntil: 'networkidle' });
 
-  // Wait for fonts to load
-  await page.evaluate(() => document.fonts.ready);
+    const failedFonts = await page.evaluate(async () => {
+      await document.fonts.ready;
+      return [...document.fonts].filter(f => f.status === 'error').map(f => f.family);
+    });
+    if (failedFonts.length > 0) {
+      console.warn(`⚠️  Fonts failed to load: ${[...new Set(failedFonts)].join(', ')}`);
+    }
 
-  // Generate PDF
-  const pdfBuffer = await page.pdf({
-    format: format,
-    printBackground: true,
-    margin: {
-      top: '0.6in',
-      right: '0.6in',
-      bottom: '0.6in',
-      left: '0.6in',
-    },
-    preferCSSPageSize: false,
-  });
+    pdfBuffer = await page.pdf({
+      format,
+      printBackground: true,
+      margin: { top: '0.6in', right: '0.6in', bottom: '0.6in', left: '0.6in' },
+      preferCSSPageSize: false,
+    });
+  } finally {
+    await browser.close();
+  }
 
-  // Write PDF
-  const { writeFile } = await import('fs/promises');
+  await mkdir(dirname(outputPath), { recursive: true });
   await writeFile(outputPath, pdfBuffer);
 
   // Count pages (approximate from PDF structure)
   const pdfString = pdfBuffer.toString('latin1');
   const pageCount = (pdfString.match(/\/Type\s*\/Page[^s]/g) || []).length;
-
-  await browser.close();
 
   console.log(`✅ PDF generated: ${outputPath}`);
   console.log(`📊 Pages: ${pageCount}`);
