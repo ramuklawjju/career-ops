@@ -105,6 +105,8 @@ type PipelineModel struct {
 	// Status picker sub-state
 	statusPicker bool
 	statusCursor int
+	// Last error, shown in the help bar until the next key press
+	errorText string
 }
 
 // NewPipelineModel creates a new pipeline screen.
@@ -142,11 +144,38 @@ func (m PipelineModel) Width() int { return m.width }
 // Height returns the current height.
 func (m PipelineModel) Height() int { return m.height }
 
-// CopyReportCache copies the report cache from another pipeline model.
-func (m *PipelineModel) CopyReportCache(other *PipelineModel) {
-	for k, v := range other.reportCache {
-		m.reportCache[k] = v
+// SetError shows a message in the help bar until the next key press.
+func (m *PipelineModel) SetError(text string) { m.errorText = text }
+
+// Reload replaces the data and keeps the tab, sort, view and selected offer.
+func (m *PipelineModel) Reload(apps []model.CareerApplication, metrics model.PipelineMetrics) {
+	selected, hadSelection := m.CurrentApp()
+	m.apps = apps
+	m.metrics = metrics
+	m.applyFilterAndSort()
+	if m.cursor >= len(m.filtered) {
+		m.cursor = max(0, len(m.filtered)-1)
 	}
+	if hadSelection {
+		m.selectApp(selected)
+	}
+	m.adjustScroll()
+}
+
+// selectApp moves the cursor to the given offer if it is in the current list.
+func (m *PipelineModel) selectApp(app model.CareerApplication) {
+	for i, a := range m.filtered {
+		if a.Number == app.Number && a.Company == app.Company {
+			m.cursor = i
+			return
+		}
+	}
+}
+
+// moveCursor moves the selection by delta rows and keeps it visible.
+func (m *PipelineModel) moveCursor(delta int) {
+	m.cursor = max(0, min(m.cursor+delta, len(m.filtered)-1))
+	m.adjustScroll()
 }
 
 // EnrichReport caches report summary data for preview.
@@ -171,6 +200,7 @@ func (m PipelineModel) CurrentApp() (model.CareerApplication, bool) {
 func (m PipelineModel) Update(msg tea.Msg) (PipelineModel, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyMsg:
+		m.errorText = ""
 		if m.statusPicker {
 			return m.handleStatusPicker(msg)
 		}
@@ -188,25 +218,13 @@ func (m PipelineModel) handleKey(msg tea.KeyMsg) (PipelineModel, tea.Cmd) {
 	case "q", "esc":
 		return m, func() tea.Msg { return PipelineClosedMsg{} }
 
-	case "down":
-		if len(m.filtered) > 0 {
-			m.cursor++
-			if m.cursor >= len(m.filtered) {
-				m.cursor = len(m.filtered) - 1
-			}
-			m.adjustScroll()
-			return m, m.loadCurrentReport()
-		}
+	case "down", "j":
+		m.moveCursor(1)
+		return m, m.loadCurrentReport()
 
-	case "up":
-		if len(m.filtered) > 0 {
-			m.cursor--
-			if m.cursor < 0 {
-				m.cursor = 0
-			}
-			m.adjustScroll()
-			return m, m.loadCurrentReport()
-		}
+	case "up", "k":
+		m.moveCursor(-1)
+		return m, m.loadCurrentReport()
 
 	case "s":
 		// Cycle sort mode
@@ -244,6 +262,12 @@ func (m PipelineModel) handleKey(msg tea.KeyMsg) (PipelineModel, tea.Cmd) {
 		} else {
 			m.viewMode = "grouped"
 		}
+		selected, ok := m.CurrentApp()
+		m.applyFilterAndSort()
+		if ok {
+			m.selectApp(selected)
+		}
+		m.adjustScroll()
 
 	case "enter":
 		if app, ok := m.CurrentApp(); ok && app.ReportPath != "" {
@@ -269,15 +293,12 @@ func (m PipelineModel) handleKey(msg tea.KeyMsg) (PipelineModel, tea.Cmd) {
 		}
 
 	case "pgdown", "ctrl+d":
-		m.scrollOffset += m.height / 2
-		return m, nil
+		m.moveCursor(max(1, m.height/2))
+		return m, m.loadCurrentReport()
 
 	case "pgup", "ctrl+u":
-		m.scrollOffset -= m.height / 2
-		if m.scrollOffset < 0 {
-			m.scrollOffset = 0
-		}
-		return m, nil
+		m.moveCursor(-max(1, m.height/2))
+		return m, m.loadCurrentReport()
 	}
 
 	return m, nil
@@ -343,7 +364,7 @@ func (m *PipelineModel) applyFilterAndSort() {
 		case filterAll:
 			filtered = append(filtered, app)
 		case filterTop:
-			if app.Score >= 4.0 && norm != "no_aplicar" {
+			if app.Score >= 4.0 && norm != "skip" {
 				filtered = append(filtered, app)
 			}
 		default:
@@ -463,6 +484,10 @@ func (m PipelineModel) View() string {
 	if availHeight < 3 {
 		availHeight = 3
 	}
+	if m.statusPicker {
+		// Leave room for the picker, or it pushes the header off the screen
+		availHeight = max(1, availHeight-len(statusOptions)-1)
+	}
 	if len(bodyLines) > availHeight {
 		bodyLines = bodyLines[:availHeight]
 	}
@@ -545,7 +570,7 @@ func (m PipelineModel) countForFilter(filter string) int {
 		case filterAll:
 			count++
 		case filterTop:
-			if app.Score >= 4.0 && norm != "no_aplicar" {
+			if app.Score >= 4.0 && norm != "skip" {
 				count++
 			}
 		default:
@@ -633,7 +658,7 @@ func (m PipelineModel) renderAppLine(app model.CareerApplication, selected bool)
 	padStyle := lipgloss.NewStyle().Padding(0, 2)
 
 	// Column widths
-	scoreW := 5   // "4.5  "
+	scoreW := 5 // "4.5  "
 	companyW := 20
 	statusW := 12
 	compW := 14
@@ -648,17 +673,11 @@ func (m PipelineModel) renderAppLine(app model.CareerApplication, selected bool)
 	score := scoreStyle.Render(fmt.Sprintf("%.1f", app.Score))
 
 	// Company (truncate)
-	company := app.Company
-	if len(company) > companyW {
-		company = company[:companyW-3] + "..."
-	}
+	company := data.Truncate(app.Company, companyW)
 	companyStyle := lipgloss.NewStyle().Foreground(m.theme.Text).Width(companyW)
 
 	// Role (truncate)
-	role := app.Role
-	if len(role) > roleW {
-		role = role[:roleW-3] + "..."
-	}
+	role := data.Truncate(app.Role, roleW)
 	roleStyle := lipgloss.NewStyle().Foreground(m.theme.Subtext).Width(roleW)
 
 	// Status with color -- fixed column
@@ -670,10 +689,7 @@ func (m PipelineModel) renderAppLine(app model.CareerApplication, selected bool)
 	// Comp from report cache -- fixed column
 	compText := ""
 	if summary, ok := m.reportCache[app.ReportPath]; ok && summary.comp != "" {
-		comp := summary.comp
-		if len(comp) > compW-1 {
-			comp = comp[:compW-4] + "..."
-		}
+		comp := data.Truncate(summary.comp, compW-1)
 		compStyle := lipgloss.NewStyle().Foreground(m.theme.Yellow)
 		compText = compStyle.Render(comp)
 	}
@@ -705,7 +721,7 @@ func (m PipelineModel) renderPreview() string {
 	divider := lipgloss.NewStyle().Foreground(m.theme.Overlay)
 
 	var lines []string
-	lines = append(lines, padStyle.Render(divider.Render(strings.Repeat("\u2500", m.width-4))))
+	lines = append(lines, padStyle.Render(divider.Render(strings.Repeat("\u2500", max(0, m.width-4)))))
 
 	labelStyle := lipgloss.NewStyle().Foreground(m.theme.Sky).Bold(true)
 	valueStyle := lipgloss.NewStyle().Foreground(m.theme.Text)
@@ -715,7 +731,7 @@ func (m PipelineModel) renderPreview() string {
 	if summary, ok := m.reportCache[app.ReportPath]; ok {
 		if summary.archetype != "" {
 			lines = append(lines, padStyle.Render(
-				labelStyle.Render("Arquetipo: ")+valueStyle.Render(summary.archetype)))
+				labelStyle.Render("Archetype: ")+valueStyle.Render(summary.archetype)))
 		}
 		if summary.tldr != "" {
 			lines = append(lines, padStyle.Render(
@@ -731,13 +747,10 @@ func (m PipelineModel) renderPreview() string {
 		}
 	} else if app.Notes != "" {
 		// Fallback: show notes
-		notes := app.Notes
-		if len(notes) > m.width-10 {
-			notes = notes[:m.width-13] + "..."
-		}
+		notes := data.Truncate(app.Notes, m.width-10)
 		lines = append(lines, padStyle.Render(dimStyle.Render(notes)))
 	} else {
-		lines = append(lines, padStyle.Render(dimStyle.Render("Loading preview...")))
+		lines = append(lines, padStyle.Render(dimStyle.Render("No preview available")))
 	}
 
 	return strings.Join(lines, "\n")
@@ -752,6 +765,10 @@ func (m PipelineModel) renderHelp() string {
 
 	keyStyle := lipgloss.NewStyle().Bold(true).Foreground(m.theme.Text)
 	descStyle := lipgloss.NewStyle().Foreground(m.theme.Subtext)
+
+	if m.errorText != "" {
+		return style.Foreground(m.theme.Red).Render(data.Truncate(m.errorText, m.width-2))
+	}
 
 	if m.statusPicker {
 		return style.Render(
