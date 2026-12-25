@@ -21,7 +21,9 @@ AI-powered job search automation built on Claude Code: pipeline tracking, offer 
 | `data/scan-history.tsv` | Scanner dedup history |
 | `portals.yml` | Query and company config |
 | `templates/cv-template.html` | HTML template for CVs |
-| `generate-pdf.mjs` | Puppeteer: HTML to PDF |
+| `generate-pdf.mjs` | Playwright: HTML to PDF |
+| `scan-portals.mjs` | Token-free scanner for Greenhouse, Ashby and Lever APIs |
+| `lib/tracker.mjs` | Shared tracker parsing, statuses and duplicate rules |
 | `article-digest.md` | Compact proof points from portfolio (optional) |
 | `interview-prep/story-bank.md` | Accumulated STAR+R stories across evaluations |
 | `reports/` | Evaluation reports (format: `{###}-{company-slug}-{YYYY-MM-DD}.md`) |
@@ -157,6 +159,7 @@ This system is designed to be customized by YOU (Claude). When the user asks you
 - Batch in `batch/` (gitignored except scripts and prompt)
 - Report numbering: sequential 3-digit zero-padded, max existing + 1
 - **RULE: After each batch of evaluations, run `node merge-tracker.mjs`** to merge tracker additions and avoid duplications.
+- After changing a script, run `npm test`. After changing the dashboard, run `go test ./...` in `dashboard/`.
 - **RULE: NEVER create new entries in applications.md if company+role already exists.** Update the existing entry.
 
 ### TSV Format for Tracker Additions
@@ -186,9 +189,10 @@ Write one TSV file per evaluation to `batch/tracker-additions/{num}-{company-slu
 2. **YES you can edit applications.md to UPDATE status/notes of existing entries.**
 3. All reports MUST include `**URL:**` in the header (between Score and PDF).
 4. All statuses MUST be canonical (see `templates/states.yml`).
-5. Health check: `node verify-pipeline.mjs`
-6. Normalize statuses: `node normalize-statuses.mjs`
-7. Dedup: `node dedup-tracker.mjs`
+5. Statuses and aliases are defined only in `templates/states.yml`. The scripts read it; `dashboard/internal/data/career.go` has a copy that a test keeps in sync.
+6. Health check: `node verify-pipeline.mjs`
+7. Normalize statuses: `node normalize-statuses.mjs`
+8. Dedup: `node dedup-tracker.mjs`
 
 ### Canonical States (applications.md)
 
