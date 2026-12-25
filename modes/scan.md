@@ -21,6 +21,16 @@ Leer `portals.yml` que contiene:
 - `tracked_companies`: Empresas específicas con `careers_url` para navegación directa
 - `title_filter`: Keywords positive/negative/seniority_boost para filtrado de títulos
 
+## Paso previo — Script de APIs (SIEMPRE primero)
+
+```bash
+node scan-portals.mjs
+```
+
+Consulta las APIs públicas de Greenhouse, Ashby y Lever para todas las `tracked_companies` compatibles, sin gastar tokens: filtra por título, deduplica y escribe en `data/pipeline.md` y `data/scan-history.tsv`. Por defecto solo añade ofertas publicadas en los últimos 14 días (`--days=N`, `0` = sin límite).
+
+Los niveles 1 y 2 de abajo quedan solo para las empresas que el script lista como "No public API" o "Failed". El nivel 3 se ejecuta completo.
+
 ## Estrategia de descubrimiento (3 niveles)
 
 ### Nivel 1 — Playwright directo (PRINCIPAL)
@@ -54,8 +64,8 @@ Los niveles son aditivos — se ejecutan todos, los resultados se mezclan y dedu
 2. **Leer historial**: `data/scan-history.tsv` → URLs ya vistas
 3. **Leer dedup sources**: `data/applications.md` + `data/pipeline.md`
 
-4. **Nivel 1 — Playwright scan** (paralelo en batches de 3-5):
-   Para cada empresa en `tracked_companies` con `enabled: true` y `careers_url` definida:
+4. **Nivel 1 — Playwright scan** (secuencial: el navegador es compartido):
+   Para cada empresa en `tracked_companies` con `enabled: true` y `careers_url` definida que el script no haya cubierto:
    a. `browser_navigate` a la `careers_url`
    b. `browser_snapshot` para leer todos los job listings
    c. Si la página tiene filtros/departamentos, navegar las secciones relevantes
@@ -79,22 +89,22 @@ Los niveles son aditivos — se ejecutan todos, los resultados se mezclan y dedu
       - **company**: después del " @ " en el título, o extraer del dominio/path
    c. Acumular en lista de candidatos (dedup con Nivel 1+2)
 
-6. **Filtrar por título** usando `title_filter` de `portals.yml`:
-   - Al menos 1 keyword de `positive` debe aparecer en el título (case-insensitive)
+7. **Filtrar por título** usando `title_filter` de `portals.yml`:
+   - Al menos 1 keyword de `positive` debe aparecer en el título (case-insensitive, palabra completa: "AI" no coincide con "Retail", ni "Intern" con "Internal")
    - 0 keywords de `negative` deben aparecer
    - `seniority_boost` keywords dan prioridad pero no son obligatorios
 
-7. **Deduplicar** contra 3 fuentes:
+8. **Deduplicar** contra 3 fuentes:
    - `scan-history.tsv` → URL exacta ya vista
    - `applications.md` → empresa + rol normalizado ya evaluado
    - `pipeline.md` → URL exacta ya en pendientes o procesadas
 
-8. **Para cada oferta nueva que pase filtros**:
+9. **Para cada oferta nueva que pase filtros**:
    a. Añadir a `pipeline.md` sección "Pendientes": `- [ ] {url} | {company} | {title}`
    b. Registrar en `scan-history.tsv`: `{url}\t{date}\t{query_name}\t{title}\t{company}\tadded`
 
-9. **Ofertas filtradas por título**: registrar en `scan-history.tsv` con status `skipped_title`
-10. **Ofertas duplicadas**: registrar con status `skipped_dup`
+10. **Ofertas filtradas por título**: registrar en `scan-history.tsv` con status `skipped_title`
+11. **Ofertas duplicadas**: registrar con status `skipped_dup`
 
 ## Extracción de título y empresa de WebSearch results
 
